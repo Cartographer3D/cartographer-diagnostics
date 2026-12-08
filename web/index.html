@@ -1,0 +1,555 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cartographer Diagnostics</title>
+<link rel="icon" href="/resources/icon.png">
+<style>
+  /* No web fonts or libraries are loaded (printers are often offline). */
+  :root {
+    --bg: #0f1218; --bar: #131720; --card: #181c24; --well: #141820;
+    --line: #2a303b; --line-soft: #232934; --line-strong: #343c4a;
+    --text: #e8ebf0; --text-2: #c9d0db; --muted: #9aa3b2;
+    --accent: #5b9dff; --accent-ink: #0b1220; --accent-soft: #1c2a44; --accent-text: #7fb2ff;
+    --ok: #4cc38a; --ok-soft: #17251f; --ok-text: #7fe0ae;
+    --warn: #f5b74e; --warn-soft: #2c2413; --warn-line: #5c4a1c; --warn-text: #f5d48a;
+    --bad: #e5645f; --bad-soft: #2d1a1b; --bad-line: #6b2f31; --bad-text: #ffb4b0;
+    --violet: #b9a2ff;
+    --sans: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg); color: var(--text); font: 16px/1.5 var(--sans); }
+  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; }
+  [hidden] { display: none !important; }
+
+  header.top { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+               padding: 14px clamp(16px, 4vw, 32px); border-bottom: 1px solid var(--line-soft); background: var(--bar); }
+  .brand { display: flex; align-items: center; gap: 16px; }
+  .brand img { height: 52px; width: auto; display: block; }
+  .brand i { width: 1px; height: 28px; background: #2c3441; }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text-2); }
+  .pill { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; font-size: 13px; font-weight: 500;
+          background: var(--well); color: var(--muted); border: 1px solid var(--line-soft); }
+  .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #5a6474; }
+  .pill.ok { background: var(--ok-soft); color: var(--ok-text); border-color: transparent; } .pill.ok::before { background: var(--ok); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn-text); border-color: transparent; } .pill.warn::before { background: var(--warn); }
+  .pill.bad { background: var(--bad-soft); color: var(--bad-text); border-color: transparent; } .pill.bad::before { background: var(--bad); }
+
+  main { flex: 1; width: 100%; max-width: 1080px; margin: 0 auto; padding: 32px clamp(16px, 4vw, 32px) 56px;
+         display: flex; flex-direction: column; gap: 24px; }
+  h2 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -.01em; }
+  p { margin: 0; max-width: 72ch; }
+  .muted { color: var(--muted); } .small { font-size: 13px; }
+  code { font-family: var(--mono); font-size: .9em; background: #232936; padding: 1px 6px; border-radius: 6px; }
+
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 24px 26px;
+          display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+  .note { border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; font-size: 14px;
+          background: var(--warn-soft); border: 1px solid var(--warn-line); color: var(--warn-text); }
+  .note.bad { background: var(--bad-soft); border-color: var(--bad-line); color: var(--bad-text); }
+  .note.info { background: var(--well); border-color: var(--line-soft); color: var(--text-2); }
+  .note ul { margin: 0; padding-left: 20px; }
+
+  button { font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; border-radius: 10px; padding: 9px 16px;
+           border: 1px solid var(--line-strong); background: #1f2530; color: var(--text); }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  button.danger { background: var(--bad); border-color: var(--bad); color: #1c0b0b; }
+  button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  select { font: inherit; font-size: 14px; color: var(--text); background: #1f2530; border: 1px solid var(--line-strong);
+           border-radius: 10px; padding: 8px 10px; }
+  .seg { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 10px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; background: transparent; color: var(--muted); padding: 8px 14px; }
+  .seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--text); }
+
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .tile { background: var(--well); border: 1px solid var(--line-soft); border-radius: 12px; padding: 12px 14px; min-width: 0; }
+  .tile span { display: block; font-size: 12px; color: var(--muted); }
+  .tile b { display: block; font: 600 19px/1.3 var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tile small { font: 400 12px var(--sans); color: var(--muted); }
+
+  .plot { position: relative; background: var(--well); border: 1px solid var(--line-soft); border-radius: 12px; }
+  .plot canvas { display: block; width: 100%; height: 320px; }
+  .plot .empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 14px;
+                 text-align: center; padding: 20px; pointer-events: none; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; color: var(--text-2); }
+  .legend i { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+
+  ul.checks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  ul.checks li { display: grid; grid-template-columns: 92px minmax(120px, 190px) 1fr; gap: 4px 14px; align-items: baseline;
+                 background: var(--well); border: 1px solid var(--line-soft); border-radius: 12px; padding: 12px 14px; font-size: 14px; }
+  ul.checks li.warn { border-color: var(--warn-line); } ul.checks li.bad { border-color: var(--bad-line); }
+  ul.checks .st { font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--ok-text); }
+  ul.checks li.warn .st { color: var(--warn-text); } ul.checks li.bad .st { color: var(--bad-text); } ul.checks li.info .st { color: var(--muted); }
+  ul.checks b { font-weight: 600; } ul.checks .val { font-family: var(--mono); font-size: 13px; color: var(--text-2); }
+  ul.checks p { grid-column: 2 / -1; color: var(--muted); font-size: 13px; max-width: none; }
+  @media (max-width: 640px) { ul.checks li { grid-template-columns: 1fr; } ul.checks p { grid-column: 1; } }
+
+  dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; margin: 0; font-size: 14px; }
+  dl.facts dt { color: var(--muted); } dl.facts dd { margin: 0; font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <img src="/resources/logo-white.png" alt="Cartographer 3D">
+    <i></i>
+    <h1>Cartographer Diagnostics</h1>
+  </div>
+  <div class="row">
+    <span class="pill" id="coil" hidden></span>
+    <span class="pill" id="link">Connecting</span>
+  </div>
+</header>
+
+<main>
+  <div class="note bad" id="offline" hidden></div>
+
+  <div class="note" id="lowrate" hidden>
+    <p><b>Low-rate view.</b> Klipper only publishes the probe's latest reading about four times a second. The probe measures
+      several hundred times a second; to see every sample, and to run the touch test, add the live-stream add-on to Klipper.</p>
+    <p class="small">This copies <code>cartographer_live.py</code> into <code>klipper/klippy/extras</code>, adds
+      <code>[cartographer_live]</code> to printer.cfg, and needs one Klipper restart.</p>
+    <div class="row">
+      <button class="primary" id="install">Install add-on</button>
+      <button id="restart" hidden>Restart Klipper</button>
+      <span class="small" id="install-msg"></span>
+    </div>
+  </div>
+
+  <section class="card" aria-labelledby="live-h">
+    <div class="card-head">
+      <h2 id="live-h">Live stream</h2>
+      <div class="row">
+        <label class="small muted" for="window">Window</label>
+        <select id="window">
+          <option value="2">2 s</option><option value="5">5 s</option><option value="10" selected>10 s</option>
+          <option value="30">30 s</option><option value="60">60 s</option>
+        </select>
+        <button id="pause" aria-pressed="false">Pause</button>
+      </div>
+    </div>
+    <div class="tiles">
+      <div class="tile"><span>Frequency</span><b id="t-freq">-</b></div>
+      <div class="tile"><span>Noise in window</span><b id="t-noise">-</b></div>
+      <div class="tile"><span>Coil temperature</span><b id="t-temp">-</b></div>
+      <div class="tile"><span>Sample rate</span><b id="t-rate">-</b></div>
+      <div class="tile"><span>Toolhead Z</span><b id="t-z">-</b></div>
+    </div>
+    <div class="plot">
+      <canvas id="live" role="img" aria-label="Probe frequency over time"></canvas>
+      <div class="empty" id="live-empty">Waiting for samples</div>
+    </div>
+    <p class="small muted">Frequency rises as the coil gets closer to metal. Noise is the peak-to-peak spread and standard
+      deviation of the samples in the window; it is only meaningful while the toolhead is still.</p>
+  </section>
+
+  <section class="card" aria-labelledby="health-h">
+    <div class="card-head">
+      <h2 id="health-h">Health check</h2>
+      <div class="row">
+        <span class="pill" id="health-verdict" hidden></span>
+        <button class="primary" id="health-run">Run health check</button>
+      </div>
+    </div>
+    <p class="muted">Records the stream for 10 seconds and looks for the signs of a faulty probe: sensor errors, lost samples,
+      excess noise, spikes, sudden level shifts, steady interference, drift and a bad thermistor. Keep the toolhead still, ideally
+      a few millimetres above the bed. Nothing moves.</p>
+    <div class="note bad" id="health-error" hidden></div>
+    <p id="health-summary" hidden></p>
+    <ul class="checks" id="health-checks" hidden></ul>
+    <p class="small muted" id="health-context" hidden></p>
+  </section>
+
+  <section class="card" aria-labelledby="touch-h">
+    <div class="card-head">
+      <h2 id="touch-h">Touch test</h2>
+      <div class="row">
+        <div class="seg" role="group" aria-label="Z range shown">
+          <button id="view-near" aria-pressed="true">Near bed</button>
+          <button id="view-full" aria-pressed="false">Full descent</button>
+        </div>
+        <button class="primary" id="touch-run">Run touch test</button>
+      </div>
+    </div>
+    <p class="muted">Homes, then lowers the nozzle from Z5 to Z-0.5 twice (2 mm/s, then 3.3 mm/s) while recording the stream,
+      the same moves as the <code>TAP_DATA</code> macro. The curve should bend where the nozzle meets the bed.</p>
+
+    <div class="note" id="touch-confirm" hidden>
+      <p><b>This moves the printer.</b> Before you start:</p>
+      <ul>
+        <li>The bed is clear and the nozzle is clean and cold enough not to mark the surface.</li>
+        <li>The nozzle will press about 0.5 mm into the bed, twice.</li>
+        <li>Stay by the printer. Emergency stop is shown here while the test runs.</li>
+      </ul>
+      <div class="row">
+        <button class="primary" id="touch-start">Start touch test</button>
+        <button id="touch-cancel">Cancel</button>
+      </div>
+    </div>
+
+    <div class="row" id="touch-progress" hidden>
+      <span class="pill warn" id="touch-step">Starting</span>
+      <button class="danger" id="estop">Emergency stop</button>
+    </div>
+    <div class="note bad" id="touch-error" hidden></div>
+
+    <div class="plot">
+      <canvas id="touch" role="img" aria-label="Probe frequency against Z during each descent"></canvas>
+      <div class="empty" id="touch-empty">No touch test recorded yet</div>
+    </div>
+    <div class="row" style="justify-content: space-between">
+      <div class="legend" id="touch-legend"></div>
+      <div class="row" id="touch-files"></div>
+    </div>
+    <p class="small muted" id="touch-files-note" hidden>The CSV files have the same columns as
+      <code>CARTOGRAPHER_STREAM</code> output, so they can also be uploaded to tools.cartographer3d.com/touchtest.</p>
+  </section>
+
+  <section class="card" aria-labelledby="info-h">
+    <h2 id="info-h">Probe</h2>
+    <dl class="facts" id="facts"><dt>Status</dt><dd>Loading</dd></dl>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const COLORS = ["#5b9dff", "#b9a2ff"];
+const BAD_COUNTS = new Set([0, 83887360, 0xFFFFFFF]);   // sensor not ready / coil shorted or disconnected
+const KEEP_SECONDS = 65;
+const MIN_SPAN_HZ = 2000;   // smallest frequency range the live chart will show
+
+// Rolling sample store (parallel arrays, oldest first)
+const S = { t: [], f: [], temp: [], z: [], raw: [] };
+let mode = "offline", paused = null, windowSec = 10, dirty = true;
+let test = { active: false, run: -1, runs: [] }, touchView = "near";
+
+const fmtHz = v => v.toLocaleString("en-US", { maximumFractionDigits: 0 }) + " Hz";
+const fmt = (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+
+function addSamples(rows) {
+  for (const r of rows) {
+    if (r[0] == null || r[1] == null) continue;
+    if (S.t.length && r[0] <= S.t[S.t.length - 1]) {
+      if (r[0] < S.t[S.t.length - 1] - 5) for (const k in S) S[k].length = 0;   // Klipper restarted: clock went back
+      else continue;
+    }
+    S.t.push(r[0]); S.f.push(r[1]); S.temp.push(r[2]); S.z.push(r[5]); S.raw.push(r[6]);
+    if (test.run >= 0) test.runs[test.run].rows.push(r);
+  }
+  const cut = S.t[S.t.length - 1] - KEEP_SECONDS;
+  if (S.t.length > 2000 && S.t[1000] < cut) {
+    let i = 0; while (S.t[i] < cut) i++;
+    for (const k in S) S[k].splice(0, i);
+  }
+  dirty = true;
+}
+
+// ---------------------------------------------------------------------------------------
+// Charts
+// ---------------------------------------------------------------------------------------
+function niceTicks(lo, hi, n) {
+  const span = hi - lo || 1, raw = span / n, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 5, 10].map(m => m * mag).find(s => s >= raw);
+  const ticks = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-6; v += step) ticks.push(v);
+  return { ticks, digits: Math.max(0, -Math.floor(Math.log10(step))) };
+}
+
+function setup(canvas) {
+  const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  }
+  const g = canvas.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  g.font = '12px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+  return { g, box: { l: 92, r: w - 14, t: 14, b: h - 30 } };
+}
+
+function axes(g, box, x0, x1, y0, y1, xLabel, xTicks) {
+  const yt = niceTicks(y0, y1, 5);
+  g.strokeStyle = "#232934"; g.fillStyle = "#9aa3b2"; g.lineWidth = 1;
+  g.textAlign = "right"; g.textBaseline = "middle";
+  for (const v of yt.ticks) {
+    const y = box.b - (v - y0) / (y1 - y0) * (box.b - box.t);
+    g.beginPath(); g.moveTo(box.l, y + .5); g.lineTo(box.r, y + .5); g.stroke();
+    g.fillText(fmt(v, Math.min(yt.digits, 2)), box.l - 8, y);
+  }
+  g.textAlign = "center"; g.textBaseline = "top";
+  for (const v of xTicks) {
+    const x = box.l + (v - x0) / (x1 - x0) * (box.r - box.l);
+    g.beginPath(); g.moveTo(x + .5, box.t); g.lineTo(x + .5, box.b); g.stroke();
+    g.fillText(xLabel(v), x, box.b + 8);
+  }
+}
+
+function drawLive() {
+  const src = paused || S, n = src.t.length, { g, box } = setup($("live"));
+  $("live-empty").hidden = n > 1;
+  if (n < 2) return;
+  const t1 = src.t[n - 1], t0 = t1 - windowSec;
+  let i0 = n - 1; while (i0 > 0 && src.t[i0 - 1] >= t0) i0--;
+  let lo = Infinity, hi = -Infinity, sum = 0;
+  for (let i = i0; i < n; i++) { const v = src.f[i]; if (v < lo) lo = v; if (v > hi) hi = v; sum += v; }
+  const count = n - i0, mean = sum / count;
+  let sq = 0; for (let i = i0; i < n; i++) sq += (src.f[i] - mean) ** 2;
+  // Never zoom in closer than MIN_SPAN_HZ, so idle noise reads as a flat line; the centre is
+  // snapped so the axis does not creep with every sample. Real movement still widens the view.
+  let y0 = lo - (hi - lo) * 0.1, y1 = hi + (hi - lo) * 0.1;
+  if (y1 - y0 < MIN_SPAN_HZ) {
+    const mid = Math.round((lo + hi) / 2 / 250) * 250;
+    y0 = mid - MIN_SPAN_HZ / 2; y1 = mid + MIN_SPAN_HZ / 2;
+  }
+  axes(g, box, t0, t1, y0, y1, v => v >= t1 - 1e-6 ? "now" : "-" + fmt(t1 - v, windowSec < 5 ? 1 : 0) + " s",
+       niceTicks(0, windowSec, 5).ticks.map(d => t1 - d));
+
+  // One min/max bar per pixel column keeps every spike visible at any sample rate
+  const W = box.r - box.l, H = box.b - box.t, px = t => box.l + (t - t0) / windowSec * W, py = v => box.b - (v - y0) / (y1 - y0) * H;
+  g.strokeStyle = COLORS[0]; g.lineWidth = 1.4; g.lineJoin = "round"; g.beginPath();
+  if (count <= W * 1.5) {
+    for (let i = i0; i < n; i++) i === i0 ? g.moveTo(px(src.t[i]), py(src.f[i])) : g.lineTo(px(src.t[i]), py(src.f[i]));
+  } else {
+    let col = -1, cmin = 0, cmax = 0, first = true;
+    const flush = () => { if (col < 0) return; const x = box.l + col + .5;
+      first ? g.moveTo(x, py(cmin)) : g.lineTo(x, py(cmin)); g.lineTo(x, py(cmax)); first = false; };
+    for (let i = i0; i < n; i++) {
+      const c = Math.min(W - 1, Math.floor((src.t[i] - t0) / windowSec * W)), v = src.f[i];
+      if (c !== col) { flush(); col = c; cmin = cmax = v; } else { if (v < cmin) cmin = v; if (v > cmax) cmax = v; }
+    }
+    flush();
+  }
+  g.stroke();
+
+  // Tiles
+  let r0 = n - 1; while (r0 > 0 && src.t[r0 - 1] >= t1 - 1) r0--;
+  const last = n - 1, raw = src.raw[last];
+  $("t-freq").textContent = fmtHz(src.f[last]);
+  $("t-noise").innerHTML = count > 2 ? fmt(hi - lo, 0) + " Hz <small>p-p, σ " + fmt(Math.sqrt(sq / count), 1) + "</small>" : "-";
+  $("t-temp").textContent = src.temp[last] == null ? "-" : fmt(src.temp[last], 1) + " °C";
+  $("t-rate").textContent = fmt(n - r0, 0) + " Hz";
+  $("t-z").textContent = src.z[last] == null ? "-" : fmt(src.z[last], 3) + " mm";
+  const coil = $("coil"), bad = BAD_COUNTS.has(raw);
+  coil.hidden = !bad;
+  if (bad) { coil.className = "pill bad"; coil.textContent = raw === 0xFFFFFFF ? "Coil shorted or not connected" : "Sensor not ready"; }
+}
+
+function drawTouch() {
+  const runs = test.runs.filter(r => r.rows.length > 1), { g, box } = setup($("touch"));
+  $("touch-empty").hidden = runs.length > 0;
+  if (!runs.length) return;
+  let x0 = Infinity, x1 = -Infinity;   // x0 is the high Z (left), x1 the low Z (right)
+  for (const r of runs) for (const s of r.rows) { if (s[5] == null) continue; if (s[5] < x0) x0 = s[5]; if (s[5] > x1) x1 = s[5]; }
+  [x0, x1] = [touchView === "near" ? Math.min(x1, 1) : x1, x0];
+  if (!(x0 > x1)) return;
+  let lo = Infinity, hi = -Infinity;
+  for (const r of runs) for (const s of r.rows) {
+    if (s[5] == null || s[5] > x0 || s[5] < x1) continue;
+    if (s[1] < lo) lo = s[1]; if (s[1] > hi) hi = s[1];
+  }
+  if (!(hi >= lo)) return;
+  const pad = Math.max((hi - lo) * 0.08, 5), y0 = lo - pad, y1 = hi + pad;
+  axes(g, box, x0, x1, y0, y1, v => "Z " + fmt(v, 2), niceTicks(x1, x0, 6).ticks);
+  const W = box.r - box.l, H = box.b - box.t;
+  g.save(); g.beginPath(); g.rect(box.l, box.t, W, H); g.clip();
+  runs.forEach(r => {
+    g.strokeStyle = COLORS[r.index % COLORS.length]; g.lineWidth = 1.6; g.lineJoin = "round"; g.beginPath();
+    let first = true;
+    for (const s of r.rows) {
+      if (s[5] == null) continue;
+      const x = box.l + (s[5] - x0) / (x1 - x0) * W, y = box.b - (s[1] - y0) / (y1 - y0) * H;
+      first ? g.moveTo(x, y) : g.lineTo(x, y); first = false;
+    }
+    g.stroke();
+  });
+  g.restore();
+}
+
+function frame() {
+  if (dirty) { dirty = false; drawLive(); drawTouch(); }
+  requestAnimationFrame(frame);
+}
+window.addEventListener("resize", () => { dirty = true; });
+
+// ---------------------------------------------------------------------------------------
+// Stream
+// ---------------------------------------------------------------------------------------
+function setMode(m, msg) {
+  mode = m;
+  const link = $("link");
+  link.className = "pill " + (m === "live" ? "ok" : m === "poll" ? "warn" : "bad");
+  link.textContent = m === "live" ? "Live stream" : m === "poll" ? "Low-rate view" : "Not connected";
+  $("lowrate").hidden = m !== "poll";
+  const off = $("offline");
+  off.hidden = !msg; off.textContent = msg || "";
+  off.className = "note " + (m === "offline" ? "bad" : "");
+  $("touch-run").disabled = m !== "live" || test.active;
+  $("touch-run").title = m === "live" ? "" : "The touch test needs the full-rate live stream";
+}
+
+function onTest(m) {
+  const done = m.ev === "done" || m.ev === "error" || m.ev === "idle";
+  if (m.ev === "begin") { test.runs = m.runs.map((r, i) => ({ ...r, index: i, rows: [] })); test.run = -1; }
+  if (m.ev === "run_start" && test.runs[m.run]) { test.runs[m.run].rows = []; test.run = m.run; }
+  if (m.ev === "run_stop" || done) test.run = -1;
+  test.active = !done;
+  $("touch-progress").hidden = done;
+  if (m.msg) $("touch-step").textContent = m.msg;
+  if (m.ev !== "idle") { $("touch-error").hidden = m.ev !== "error"; $("touch-error").textContent = m.ev === "error" ? "Touch test stopped: " + m.msg : ""; }
+  $("touch-run").disabled = mode !== "live" || test.active;
+  renderFiles();
+  dirty = true;
+}
+
+function renderFiles() {
+  const runs = test.runs.filter(r => r.rows.length > 1);
+  $("touch-legend").innerHTML = runs.map(r => `<span><i style="background:${COLORS[r.index % COLORS.length]}"></i>${r.label} (${r.rows.length.toLocaleString("en-US")} samples)</span>`).join("");
+  const files = $("touch-files");
+  files.textContent = "";
+  $("touch-files-note").hidden = test.active || !runs.length;
+  if (test.active) return;
+  for (const r of runs) {
+    const b = document.createElement("button");
+    b.textContent = "Download " + r.file;
+    b.onclick = () => {
+      const csv = "time,frequency,temperature,position_x,position_y,position_z\n" +
+        r.rows.map(s => [s[0], s[1], s[2], s[3] ?? "", s[4] ?? "", s[5] ?? ""].join(",")).join("\n") + "\n";
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+      a.download = r.file; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
+    files.appendChild(b);
+  }
+}
+
+function connect() {
+  const es = new EventSource("/api/stream");
+  es.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.t === "s") addSamples(m.d);
+    else if (m.t === "status") setMode(m.mode, m.msg);
+    else if (m.t === "test") onTest(m);
+  };
+  es.onerror = () => setMode("offline", "The diagnostics server is not answering. Check that web_diagnostics.py is still running.");
+}
+
+async function post(path) {
+  let res, data = {};
+  try {
+    res = await fetch(path, { method: "POST", headers: { "X-Carto-Diagnostics": "1" } });
+    data = await res.json();
+  } catch (e) { throw new Error("The diagnostics server did not answer."); }
+  if (!res.ok) throw new Error(data.error || "Request failed.");
+  return data;
+}
+
+// ---------------------------------------------------------------------------------------
+// Controls
+// ---------------------------------------------------------------------------------------
+$("window").onchange = e => { windowSec = +e.target.value; dirty = true; };
+$("pause").onclick = e => {
+  paused = paused ? null : { t: S.t.slice(), f: S.f.slice(), temp: S.temp.slice(), z: S.z.slice(), raw: S.raw.slice() };
+  e.target.textContent = paused ? "Resume" : "Pause";
+  e.target.setAttribute("aria-pressed", paused ? "true" : "false");
+  dirty = true;
+};
+for (const v of ["near", "full"]) $("view-" + v).onclick = () => {
+  touchView = v;
+  $("view-near").setAttribute("aria-pressed", v === "near"); $("view-full").setAttribute("aria-pressed", v === "full");
+  dirty = true;
+};
+$("touch-run").onclick = () => { $("touch-confirm").hidden = false; $("touch-start").focus(); };
+$("touch-cancel").onclick = () => { $("touch-confirm").hidden = true; };
+$("touch-start").onclick = async () => {
+  $("touch-confirm").hidden = true;
+  try { await post("/api/touchtest"); }
+  catch (e) { $("touch-error").hidden = false; $("touch-error").textContent = e.message; }
+};
+$("estop").onclick = async () => {
+  try { await post("/api/emergency-stop"); $("touch-step").textContent = "Emergency stop sent"; }
+  catch (e) { $("touch-step").textContent = e.message; }
+};
+$("install").onclick = async e => {
+  e.target.disabled = true;
+  try {
+    await post("/api/install-extra");
+    $("install-msg").textContent = "Installed. Restart Klipper to load it.";
+    $("restart").hidden = false;
+  } catch (err) { $("install-msg").textContent = err.message; e.target.disabled = false; }
+};
+$("restart").onclick = async e => {
+  e.target.disabled = true;
+  try { await post("/api/restart"); $("install-msg").textContent = "Klipper is restarting. The live stream starts when it is ready."; }
+  catch (err) { $("install-msg").textContent = err.message; e.target.disabled = false; }
+};
+
+const STATUS_WORD = { ok: "Pass", warn: "Check", bad: "Fault", info: "Info" };
+$("health-run").onclick = async e => {
+  const btn = e.target, err = $("health-error");
+  btn.disabled = true; err.hidden = true;
+  let left = 10; btn.textContent = "Measuring, 10 s";
+  const tick = setInterval(() => { left = Math.max(0, left - 1); btn.textContent = left ? "Measuring, " + left + " s" : "Analysing"; }, 1000);
+  try { renderHealth(await post("/api/health")); }
+  catch (ex) { err.hidden = false; err.textContent = ex.message; }
+  clearInterval(tick); btn.textContent = "Run health check"; btn.disabled = false;
+};
+
+function renderHealth(r) {
+  const v = $("health-verdict");
+  v.hidden = false; v.className = "pill " + r.verdict;
+  v.textContent = r.verdict === "ok" ? "Healthy" : r.verdict === "warn" ? "Worth a look" : "Fault found";
+  $("health-summary").hidden = false; $("health-summary").textContent = r.summary;
+  const ul = $("health-checks"); ul.hidden = false; ul.textContent = "";
+  for (const c of r.checks) {
+    const li = document.createElement("li"); li.className = c.status;
+    for (const [tag, cls, text] of [["span", "st", STATUS_WORD[c.status] || c.status], ["b", "", c.title], ["span", "val", c.value], ["p", "", c.detail]]) {
+      const el = document.createElement(tag); if (cls) el.className = cls; el.textContent = text; li.appendChild(el);
+    }
+    ul.appendChild(li);
+  }
+  const c = r.context || {}, s = r.stats || {}, on = [], off = [];
+  for (const [k, name] of [["motors", "motors"], ["bed_heater", "bed heater"], ["hotend_heater", "hotend heater"], ["fan", "part fan"]]) (c[k] ? on : off).push(name);
+  $("health-context").hidden = false;
+  $("health-context").textContent = (s.samples || 0).toLocaleString("en-US") + " samples. Measured with " +
+    (on.length ? on.join(", ") + " on" : "everything off") + (on.length && off.length ? "; " + off.join(", ") + " off" : "") +
+    ". Each of these can add electrical noise, so compare a run with them on against a run with them off." +
+    (c.printing ? " A print was in progress, so the result is not reliable." : "");
+}
+
+async function refreshInfo() {
+  try {
+    const i = await (await fetch("/api/info")).json();
+    const c = i.cartographer || {}, mcu = (c.mcu || {}).constants || {}, model = m => (m && m.current_model && m.current_model !== "none") ? m.current_model : "none loaded";
+    const rows = [
+      ["Klipper", i.moonraker ? i.klippy_state + (i.klippy_state === "ready" ? "" : " - " + i.klippy_message) : "Moonraker not reachable"],
+      ["Printer", (i.print_state || "unknown") + (i.homed_axes ? ", homed " + i.homed_axes.toUpperCase() : ", not homed")],
+      ["Plugin", i.cartographer ? "loaded" : "[cartographer] not loaded"],
+      ["Scan model", model(c.scan)], ["Touch model", model(c.touch)],
+      ["Live-stream add-on", mode === "live" ? "active" : i.extra_file ? "installed, not loaded (restart Klipper)" : "not installed"],
+    ];
+    if (mcu.sensor_frequency) rows.push(["Sensor clock", fmtHz(mcu.sensor_frequency)]);
+    if (i.z_min != null) rows.push(["Z position_min", fmt(i.z_min, 2) + " mm"]);
+    const dl = $("facts"); dl.textContent = "";
+    for (const [k, v] of rows) { const dt = document.createElement("dt"), dd = document.createElement("dd"); dt.textContent = k; dd.textContent = v; dl.append(dt, dd); }
+    if (i.extra_file && mode === "poll") { $("install").hidden = true; $("restart").hidden = false;
+      if (!$("install-msg").textContent) $("install-msg").textContent = "The add-on is installed but Klipper has not loaded it yet."; }
+  } catch (e) { /* the stream pill already reports a dead server */ }
+}
+
+connect();
+refreshInfo();
+setInterval(refreshInfo, 5000);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
