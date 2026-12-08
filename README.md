@@ -7,6 +7,8 @@ sample stream live and checks it for faults.
   with noise, coil temperature, sample rate and toolhead Z.
 - **Health check** - records 10 seconds with the printer still and looks for the signs of
   a faulty probe.
+- **Data dump** - a zip of the results, probe config and log excerpts for someone else
+  to analyse.
 - **Touch test** - runs the `TAP_DATA` moves from
   [tools.cartographer3d.com/touchtest](https://tools.cartographer3d.com/touchtest) and
   plots frequency against Z while it happens. The recordings download as CSV in the
@@ -83,8 +85,30 @@ twice (2 mm/s, then 3.3 mm/s), pressing the nozzle about 0.5 mm into the bed. It
 loaded scan model (for homing), `position_min` of -0.5 or lower on `[stepper_z]`, a clear
 bed and a clean nozzle. An emergency stop button is shown while it runs.
 
+## Data dump
+
+**Download data dump** saves a zip that someone else can analyse:
+
+| File | Contents |
+|---|---|
+| `summary.json` | Tool, Klipper and plugin versions, and what the zip contains |
+| `health_N/report.json` | Each health check from this session (the last three) |
+| `health_N/capture.csv` | The raw samples behind it, with the raw count as a last column |
+| `touch_test/*.csv` | The last touch test's descents, in `CARTOGRAPHER_STREAM` format |
+| `printer_status.json` | Probe, toolhead, heater and MCU status from Klipper |
+| `config.json` | The probe, Z stepper, bed mesh and homing config sections |
+| `klippy_excerpt.log` | Lines from the end of `klippy.log` about the probe, communication and errors |
+
+If no health check has been run yet, one is recorded first. The config sections include
+the probe's serial or CAN ID. Results are held in memory, so they are lost when
+`web_diagnostics.py` stops.
+
 ## Safety
 
 The page can move the printer, restart Klipper and edit `printer.cfg`, and it has no
 login. By default it only answers clients on the local network and rejects cross-site
 requests. Do not expose it to the internet.
+
+## Licence
+
+GPL-3.0. See [LICENSE](LICENSE).

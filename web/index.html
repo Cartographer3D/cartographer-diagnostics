@@ -213,6 +213,19 @@
       <code>CARTOGRAPHER_STREAM</code> output, so they can also be uploaded to tools.cartographer3d.com/touchtest.</p>
   </section>
 
+  <section class="card" aria-labelledby="dump-h">
+    <div class="card-head">
+      <h2 id="dump-h">Data dump</h2>
+      <button class="primary" id="dump-run">Download data dump</button>
+    </div>
+    <p class="muted">Saves a zip for someone else to analyse: every health check from this session with its raw samples, the last
+      touch test recordings, the probe's status and config sections, and the lines of klippy.log about the probe. If no health
+      check has been run yet, one is recorded first (10 seconds, nothing moves).</p>
+    <p class="small muted">The config sections include the probe's serial or CAN ID. Results are kept only while
+      <code>web_diagnostics.py</code> is running.</p>
+    <div class="note bad" id="dump-error" hidden></div>
+  </section>
+
   <section class="card" aria-labelledby="info-h">
     <h2 id="info-h">Probe</h2>
     <dl class="facts" id="facts"><dt>Status</dt><dd>Loading</dd></dl>
@@ -525,6 +538,20 @@ function renderHealth(r) {
     ". Each of these can add electrical noise, so compare a run with them on against a run with them off." +
     (c.printing ? " A print was in progress, so the result is not reliable." : "");
 }
+
+$("dump-run").onclick = async e => {
+  const btn = e.target, err = $("dump-error");
+  btn.disabled = true; btn.textContent = "Preparing"; err.hidden = true;
+  try {
+    const res = await fetch("/api/dump");
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "The dump could not be built.");
+    const name = (/filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "") || [])[1] || "cartographer-diagnostics.zip";
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(await res.blob()); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  } catch (ex) { err.hidden = false; err.textContent = ex.message || "The diagnostics server did not answer."; }
+  btn.textContent = "Download data dump"; btn.disabled = false;
+};
 
 async function refreshInfo() {
   try {

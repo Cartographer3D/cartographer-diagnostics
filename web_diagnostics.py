@@ -19,6 +19,8 @@ clients on the local network (see --public / --allow-host).
 """
 
 import argparse
+import glob
+import io
 import ipaddress
 import json
 import os
@@ -32,6 +34,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -64,6 +67,18 @@ TOUCH_RUNS = [("2 mm/s", "tapdata2mms.csv", 120), ("3.3 mm/s", "tapdata3mms.csv"
 TOUCH_START_Z = 5.0
 TOUCH_END_Z = -0.5
 HEALTH_SECONDS = 10
+TOOL_VERSION = "1.0.0"
+
+CSV_HEADER = "time,frequency,temperature,position_x,position_y,position_z"
+# Config sections and log lines worth having when someone else analyses a dump
+DUMP_SECTIONS = re.compile(r"^(mcu )?(cartographer|scanner)\b|^(stepper_z\d*|bed_mesh|safe_z_home|temperature_sensor cartographer)$")
+DUMP_LOG_LINES = re.compile(r"cartograph|scanner|retransmit|timer too close|shutdown|lost communication|"
+                            r"timeout|error|canbus|mcu '", re.I)
+DUMP_LOG_TAIL = 2 * 1024 * 1024
+DUMP_LOG_MAX = 1500
+
+# Results kept in memory for the data dump: the last few health checks and the last touch test
+_results = {"health": [], "touch": None}
 
 
 class DiagError(Exception):
@@ -300,7 +315,20 @@ def stream_loop():
 _test_lock = threading.Lock()
 
 
+def drain(q):
+    rows = []
+    while True:
+        try:
+            msg = q.get_nowait()
+        except queue.Empty:
+            return rows
+        if msg and msg.get("t") == "s":
+            rows.extend(msg["d"])
+
+
 def touch_test():
+    record = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "runs": [], "outcome": "running"}
+    _results["touch"] = record
     try:
         step = lambda text: hub.set_test(ev="step", msg=text)
         for run, (label, filename, feed) in enumerate(TOUCH_RUNS):
@@ -310,12 +338,19 @@ def touch_test():
             gcode("G90\nG1 Z%g F1200\nM400\nG4 P1000\nM400" % TOUCH_START_Z)
             hub.set_test(ev="run_start", run=run, label=label, file=filename,
                          msg="Descending at %s" % label)
-            gcode("G90\nG1 Z%g F%d\nM400\nG4 P1000\nM400" % (TOUCH_END_Z, feed))
-            time.sleep(0.3)  # let the last samples of the descent reach the page
+            q = hub.join()  # a second copy of the descent, kept here for the data dump
+            try:
+                gcode("G90\nG1 Z%g F%d\nM400\nG4 P1000\nM400" % (TOUCH_END_Z, feed))
+                time.sleep(0.3)  # let the last samples of the descent reach the page
+            finally:
+                hub.leave(q)
             hub.set_test(ev="run_stop", run=run, msg="Lifting")
+            record["runs"].append({"label": label, "file": filename, "feedrate": feed, "rows": drain(q)})
             gcode("G90\nG1 Z%g F1200" % (TOUCH_START_Z if run + 1 < len(TOUCH_RUNS) else 10))
+        record["outcome"] = "finished"
         hub.set_test(ev="done", msg="Touch test finished.")
     except DiagError as e:
+        record["outcome"] = "stopped: %s" % e
         try:
             gcode("G90\nG1 Z10 F800", timeout=30)  # best effort: do not leave the nozzle on the bed
         except DiagError:
@@ -378,7 +413,84 @@ def health_check():
         "fan": ((st.get("fan") or {}).get("speed") or 0) > 0,
         "printing": (st.get("print_stats") or {}).get("state") in ("printing", "paused"),
     }
-    return analysis.analyse(rows, minimum_count=constants.get("minimum_count"), context=context)
+    report = analysis.analyse(rows, minimum_count=constants.get("minimum_count"), context=context)
+    _results["health"].append({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "report": report, "rows": rows})
+    del _results["health"][:-3]
+    return report
+
+
+# --------------------------------------------------------------------------------------
+# Data dump
+# --------------------------------------------------------------------------------------
+
+def csv_text(rows, raw_count=False):
+    """Samples as CSV in CARTOGRAPHER_STREAM's format (optionally with the raw count appended)."""
+    cell = lambda v: "" if v is None else repr(v)
+    lines = [CSV_HEADER + (",raw_count" if raw_count else "")]
+    for r in rows:
+        lines.append(",".join(cell(v) for v in (r[:7] if raw_count else r[:6])))
+    return "\n".join(lines) + "\n"
+
+
+def log_excerpt(path):
+    """The lines of klippy.log's tail that bear on the probe, plus the latest MCU statistics."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - DUMP_LOG_TAIL))
+            lines = f.read().decode("utf-8", "replace").splitlines()[1:]
+    except OSError as e:
+        return "klippy.log could not be read: %s\n" % e
+    stats = [l for l in lines if l.startswith("Stats ")][-5:]
+    picked = [l for l in lines if not l.startswith("Stats ") and DUMP_LOG_LINES.search(l)][-DUMP_LOG_MAX:]
+    return ("# Lines from the last %d KB of %s that mention the probe, communication or errors.\n\n"
+            % (DUMP_LOG_TAIL // 1024, path) + "\n".join(picked)
+            + "\n\n# Latest MCU statistics\n\n" + "\n".join(stats) + "\n")
+
+
+def build_dump():
+    """Return (filename, bytes) of a zip with every result this session has, for someone else to analyse."""
+    notes = []
+    if not _results["health"]:
+        try:
+            health_check()  # a dump without a capture is not much use
+        except DiagError as e:
+            notes.append("No health check is included: %s" % e)
+    info, _ = moonraker("/printer/info")
+    info = info or {}
+    st = printer_objects("cartographer&configfile=settings&toolhead&print_stats&stepper_enable&heater_bed&extruder&fan"
+                         "&mcu%20cartographer&mcu%20scanner&temperature_sensor%20cartographer")
+    settings = (st.pop("configfile", None) or {}).get("settings") or {}
+    plugin = [os.path.basename(p)[len("cartographer3d_plugin-"):-len(".dist-info")] for p in
+              glob.glob(os.path.join(BASEDIR, "klippy-env", "lib", "python3*", "site-packages",
+                                     "cartographer3d_plugin-*.dist-info"))]
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    touch = _results["touch"]
+    summary = {
+        "tool": "Cartographer Diagnostics", "tool_version": TOOL_VERSION,
+        "created": time.strftime("%Y-%m-%d %H:%M:%S %z"),
+        "klipper_version": info.get("software_version"), "klippy_state": info.get("state"),
+        "plugin_version": plugin[0] if plugin else None,
+        "stream": hub.status.get("mode"), "live_addon_installed": os.path.exists(EXTRA_DST),
+        "sample_columns": CSV_HEADER.split(",") + ["raw_count"],
+        "health_checks": [h["time"] for h in _results["health"]],
+        "touch_test": touch and {"time": touch["time"], "outcome": touch["outcome"],
+                                 "runs": [{k: r[k] for k in ("label", "file", "feedrate")} for r in touch["runs"]]},
+        "notes": notes,
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("summary.json", json.dumps(summary, indent=2))
+        z.writestr("printer_status.json", json.dumps(st, indent=2))
+        z.writestr("config.json", json.dumps({k: v for k, v in settings.items() if DUMP_SECTIONS.search(k)}, indent=2))
+        for n, h in enumerate(_results["health"], 1):
+            z.writestr("health_%d/report.json" % n, json.dumps(dict(h["report"], time=h["time"]), indent=2))
+            z.writestr("health_%d/capture.csv" % n, csv_text(h["rows"], raw_count=True))
+        for r in (touch or {}).get("runs", []):
+            z.writestr("touch_test/" + r["file"], csv_text(r["rows"]))
+        if info.get("log_file"):
+            z.writestr("klippy_excerpt.log", log_excerpt(info["log_file"]))
+    return "cartographer-diagnostics-%s.zip" % stamp, buf.getvalue()
 
 
 # --------------------------------------------------------------------------------------
@@ -475,13 +587,15 @@ class Handler(BaseHTTPRequestHandler):
         return ("." not in host or host.endswith((".local", ".lan", ".home", ".internal"))
                 or host in (socket.gethostname().lower(), socket.getfqdn().lower()) or host in self.extra_hosts)
 
-    def send_body(self, body, ctype, status=200):
+    def send_body(self, body, ctype, status=200, extra=None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -537,6 +651,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_stream()
             if path == "/api/info":
                 return self.send_json(printer_info())
+            if path == "/api/dump":
+                name, body = build_dump()
+                return self.send_body(body, "application/zip", extra={"Content-Disposition": 'attachment; filename="%s"' % name})
         except Exception as e:
             return self.send_json({"error": "%s: %s" % (type(e).__name__, e)}, 500)
         self.send_json({"error": "Not found"}, 404)
