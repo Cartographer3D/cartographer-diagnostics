@@ -12,6 +12,7 @@ recorded while the toolhead is still, and looks for the faults an eddy-current
   interference    a steady tone riding on the reading (heater/fan PWM, mains, steppers)
   drift           the reading wandering while nothing moves
   temperature     the coil thermistor reading nonsense or jumping
+  noise over time (captures of 30 s or more) noise that comes and goes
 
 The limits below were set from one healthy probe idling over a bed
 (sigma about 15 Hz at 2.94 MHz, 607 samples a second). They are starting
@@ -41,8 +42,13 @@ TONE_FLOOR_RATIO = 8.0          # ...and it must stand this far above the spectr
 DRIFT_WARN_HZ = 80.0            # change over the capture, from the fitted trend
 DRIFT_BAD_HZ = 400.0
 TEMP_MIN_C, TEMP_MAX_C = -10.0, 120.0
-TEMP_JUMP_WARN_C = 1.5          # spread of the thermistor reading within one short capture
+TEMP_JUMP_WARN_C = 1.5          # jump of the thermistor reading from one sample to the next
 MOVE_TOLERANCE_MM = 0.01
+SEGMENT_S = 10.0                # long captures are also judged in pieces this long
+SEGMENT_MIN_DURATION_S = 30.0
+UNSTEADY_WARN_RATIO = 1.8       # noisiest piece against the typical piece
+UNSTEADY_BAD_RATIO = 4.0
+THERMAL_DRIFT_MIN_C = 0.5       # drift with at least this much coil temperature change is put down to temperature
 MIN_SAMPLES = 200
 
 COUNT_SHORTED = 0xFFFFFFF
@@ -198,17 +204,18 @@ def analyse(rows, minimum_count=None, context=None):
                              "No samples were lost in %.1f seconds." % duration))
 
     # -- spikes: isolated samples far from their neighbours ---------------------------
-    ordered = sorted(vf)
-    n = len(ordered)
-    median = ordered[n // 2]
-    robust_sigma = (ordered[(3 * n) // 4] - ordered[n // 4]) / 1.349
-    limit = max(SPIKE_MIN_HZ, SPIKE_SIGMAS * robust_sigma)
+    n = len(vf)
     half = 12
-    spikes, clean_t, clean_f, worst_spike = 0, [], [], 0.0
+    devs = []
     for i, v in enumerate(vf):
         lo, hi = max(0, i - half), min(n, i + half + 1)
-        local = sorted(vf[lo:hi])[(hi - lo) // 2]
-        dev = abs(v - local)
+        devs.append(abs(v - sorted(vf[lo:hi])[(hi - lo) // 2]))
+    # Spread measured around the local median, so slow drift in a long capture does not hide spikes
+    robust_sigma = 1.4826 * sorted(devs)[n // 2]
+    limit = max(SPIKE_MIN_HZ, SPIKE_SIGMAS * robust_sigma)
+    spikes, clean_t, clean_f, worst_spike = 0, [], [], 0.0
+    for i, v in enumerate(vf):
+        dev = devs[i]
         if dev > limit:
             spikes += 1
             worst_spike = max(worst_spike, dev)
@@ -301,12 +308,55 @@ def analyse(rows, minimum_count=None, context=None):
     # -- drift ---------------------------------------------------------------------------
     temp_change = (temp[-1] - temp[0]) if len(temp) > 1 else 0.0
     status = "bad" if abs(drift) > DRIFT_BAD_HZ else "warn" if abs(drift) > DRIFT_WARN_HZ else "ok"
-    checks.append(_check(
-        "drift", "Drift", status, "%+.0f Hz in %.0f s" % (drift, duration),
-        "The reading held its level." if status == "ok" else
-        "The reading moved steadily while the toolhead was still (coil temperature changed %+.2f °C). Some drift "
-        "is normal while the bed, hotend or coil is warming or cooling; on a printer at a stable temperature it "
-        "suggests the coil or its mount is moving, or the sensor is unstable." % temp_change))
+    result["stats"].update(temp_change=round(temp_change, 2))
+    if status != "ok" and abs(temp_change) >= THERMAL_DRIFT_MIN_C:
+        checks.append(_check(
+            "drift", "Drift", "info", "%+.0f Hz in %.0f s" % (drift, duration),
+            "The reading moved steadily, and the coil temperature changed %+.2f °C over the same time (about %+.0f Hz "
+            "per °C). Drift that follows temperature is expected and is what temperature compensation corrects; "
+            "repeat the check at a stable temperature to judge drift on its own." % (temp_change, drift / temp_change)))
+    else:
+        checks.append(_check(
+            "drift", "Drift", status, "%+.0f Hz in %.0f s" % (drift, duration),
+            "The reading held its level." if status == "ok" else
+            "The reading moved steadily while the toolhead was still (coil temperature changed %+.2f °C). Some drift "
+            "is normal while the bed, hotend or coil is warming or cooling; on a printer at a stable temperature it "
+            "suggests the coil or its mount is moving, or the sensor is unstable." % temp_change))
+
+    # -- long captures: does the noise come and go? --------------------------------------
+    if duration >= SEGMENT_MIN_DURATION_S:
+        temps = [(r[0], r[2]) for r in rows if r[2] is not None]
+        timeline, seg_start, i, k = [], clean_t[0], 0, 0
+        while i < len(clean_t):
+            j = i
+            while j < len(clean_t) and clean_t[j] - seg_start < SEGMENT_S:
+                j += 1
+            if j - i >= MIN_SAMPLES:
+                seg_fast, seg_freq = fast[i:j], clean_f[i:j]
+                seg_temp = []
+                while k < len(temps) and temps[k][0] < seg_start + SEGMENT_S:
+                    seg_temp.append(temps[k][1])
+                    k += 1
+                timeline.append([round(seg_start - clean_t[0], 1), round(sum(seg_freq) / len(seg_freq), 1),
+                                 round(math.sqrt(sum(v * v for v in seg_fast) / len(seg_fast)), 2),
+                                 round(sum(seg_temp) / len(seg_temp), 2) if seg_temp else None])
+            seg_start += SEGMENT_S
+            i = j
+        result["timeline"] = timeline
+        if len(timeline) >= 3:
+            sigmas = [seg[2] for seg in timeline]
+            typical = statistics.median(sigmas) or 1e-9
+            worst = max(range(len(sigmas)), key=sigmas.__getitem__)
+            ratio = sigmas[worst] / typical
+            status = "bad" if ratio > UNSTEADY_BAD_RATIO else "warn" if ratio > UNSTEADY_WARN_RATIO else "ok"
+            result["stats"].update(sigma_min=min(sigmas), sigma_max=max(sigmas))
+            checks.append(_check(
+                "steady", "Noise over time", status, "σ %s to %s" % (_hz(min(sigmas)), _hz(max(sigmas))),
+                ("The noise stayed at the same level through all %d ten-second pieces." % len(timeline))
+                if status == "ok" else
+                "The noise was %.1f times its usual level around %.0f s into the capture. Noise that comes and goes "
+                "points to something switching on and off (a heater or fan cycling, a motor moving) or an "
+                "intermittent connection that only shows now and then." % (ratio, timeline[worst][0])))
 
     # -- thermistor ----------------------------------------------------------------------
     if temp:
@@ -315,11 +365,13 @@ def analyse(rows, minimum_count=None, context=None):
             checks.append(_check("temp", "Coil temperature", "bad", "%.1f to %.1f °C" % (t_lo, t_hi),
                                  "The coil thermistor reads outside any plausible range: it is open, shorted "
                                  "or damaged. Temperature compensation will be wrong."))
-        elif t_hi - t_lo > TEMP_JUMP_WARN_C:
+        elif max((abs(b - a) for a, b in zip(temp, temp[1:])), default=0.0) > TEMP_JUMP_WARN_C:
             checks.append(_check("temp", "Coil temperature", "warn", "%.1f to %.1f °C" % (t_lo, t_hi),
-                                 "The thermistor reading moved more than expected in a few seconds. Fine if the "
-                                 "printer is heating; otherwise the thermistor reading is noisy."))
+                                 "The thermistor reading jumped between one sample and the next, which a real "
+                                 "temperature cannot do. The thermistor or its connection is noisy."))
         else:
-            checks.append(_check("temp", "Coil temperature", "ok", "%.1f °C" % (sum(temp) / len(temp)),
-                                 "The thermistor reading is plausible and steady."))
+            checks.append(_check(
+                "temp", "Coil temperature", "ok",
+                "%.1f °C" % (sum(temp) / len(temp)) if t_hi - t_lo < 0.5 else "%.1f to %.1f °C" % (t_lo, t_hi),
+                "The thermistor reading is plausible and changes smoothly."))
     return finish()

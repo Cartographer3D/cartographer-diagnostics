@@ -77,6 +77,7 @@
 
   .plot { position: relative; background: var(--well); border: 1px solid var(--line-soft); border-radius: 12px; }
   .plot canvas { display: block; width: 100%; height: 320px; }
+  .plot canvas#health-time { height: 220px; }
   .plot .empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 14px;
                  text-align: center; padding: 20px; pointer-events: none; }
   .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; color: var(--text-2); }
@@ -157,14 +158,24 @@
       <div class="row">
         <span class="pill" id="health-verdict" hidden></span>
         <button class="primary" id="health-run">Run health check</button>
+        <button id="health-long">Extended check (5 min)</button>
       </div>
     </div>
-    <p class="muted">Records the stream for 10 seconds and looks for the signs of a faulty probe: sensor errors, lost samples,
+    <p class="muted">Records the stream for 10 seconds, or 5 minutes for the extended check, and looks for the signs of a faulty probe: sensor errors, lost samples,
       excess noise, spikes, sudden level shifts, steady interference, drift and a bad thermistor. Keep the toolhead still, ideally
-      a few millimetres above the bed. Nothing moves.</p>
+      a few millimetres above the bed. Nothing moves. The extended check also shows whether the noise comes and goes, and how the
+      reading wanders over time.</p>
+    <div class="row" id="health-busy" hidden>
+      <span class="pill warn" id="health-step">Measuring</span>
+      <button id="health-cancel">Cancel</button>
+    </div>
     <div class="note bad" id="health-error" hidden></div>
     <p id="health-summary" hidden></p>
     <ul class="checks" id="health-checks" hidden></ul>
+    <div class="plot" id="health-plot" hidden>
+      <canvas id="health-time" role="img" aria-label="Average frequency of each ten seconds of the capture"></canvas>
+    </div>
+    <p class="small muted" id="health-plot-note" hidden></p>
     <p class="small muted" id="health-context" hidden></p>
   </section>
 
@@ -243,7 +254,7 @@ const MIN_SPAN_HZ = 2000;   // smallest frequency range the live chart will show
 // Rolling sample store (parallel arrays, oldest first)
 const S = { t: [], f: [], temp: [], z: [], raw: [] };
 let mode = "offline", paused = null, windowSec = 10, dirty = true;
-let test = { active: false, run: -1, runs: [] }, touchView = "near";
+let test = { active: false, run: -1, runs: [] }, touchView = "near", healthTimeline = null;
 
 const fmtHz = v => v.toLocaleString("en-US", { maximumFractionDigits: 0 }) + " Hz";
 const fmt = (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -387,8 +398,23 @@ function drawTouch() {
   g.restore();
 }
 
+function drawHealth() {
+  if (!healthTimeline || $("health-plot").hidden) return;
+  const pts = healthTimeline, { g, box } = setup($("health-time"));
+  const x0 = pts[0][0], x1 = pts[pts.length - 1][0];
+  let lo = Math.min(...pts.map(p => p[1])), hi = Math.max(...pts.map(p => p[1]));
+  const pad = Math.max((hi - lo) * 0.1, 50), y0 = lo - pad, y1 = hi + pad;
+  axes(g, box, x0, x1, y0, y1, v => fmt(v, 0) + " s", niceTicks(x0, x1, 6).ticks);
+  g.strokeStyle = COLORS[0]; g.lineWidth = 1.8; g.lineJoin = "round"; g.beginPath();
+  pts.forEach((p, i) => {
+    const x = box.l + (p[0] - x0) / (x1 - x0) * (box.r - box.l), y = box.b - (p[1] - y0) / (y1 - y0) * (box.b - box.t);
+    i ? g.lineTo(x, y) : g.moveTo(x, y);
+  });
+  g.stroke();
+}
+
 function frame() {
-  if (dirty) { dirty = false; drawLive(); drawTouch(); }
+  if (dirty) { dirty = false; drawLive(); drawTouch(); drawHealth(); }
   requestAnimationFrame(frame);
 }
 window.addEventListener("resize", () => { dirty = true; });
@@ -452,6 +478,7 @@ function connect() {
     if (m.t === "s") addSamples(m.d);
     else if (m.t === "status") setMode(m.mode, m.msg);
     else if (m.t === "test") onTest(m);
+    else if (m.t === "health") onHealth(m);
   };
   es.onerror = () => setMode("offline", "The diagnostics server is not answering. Check that web_diagnostics.py is still running.");
 }
@@ -507,15 +534,26 @@ $("restart").onclick = async e => {
 };
 
 const STATUS_WORD = { ok: "Pass", warn: "Check", bad: "Fault", info: "Info" };
-$("health-run").onclick = async e => {
-  const btn = e.target, err = $("health-error");
-  btn.disabled = true; err.hidden = true;
-  let left = 10; btn.textContent = "Measuring, 10 s";
-  const tick = setInterval(() => { left = Math.max(0, left - 1); btn.textContent = left ? "Measuring, " + left + " s" : "Analysing"; }, 1000);
-  try { renderHealth(await post("/api/health")); }
-  catch (ex) { err.hidden = false; err.textContent = ex.message; }
-  clearInterval(tick); btn.textContent = "Run health check"; btn.disabled = false;
+for (const [id, seconds] of [["health-run", 10], ["health-long", 300]]) $(id).onclick = async () => {
+  $("health-error").hidden = true;
+  try { await post("/api/health?seconds=" + seconds); }
+  catch (ex) { $("health-error").hidden = false; $("health-error").textContent = ex.message; }
 };
+$("health-cancel").onclick = () => post("/api/health/cancel").catch(() => {});
+
+function onHealth(m) {
+  const busy = m.ev === "progress" || m.ev === "analysing";
+  $("health-run").disabled = $("health-long").disabled = busy;
+  $("health-busy").hidden = !busy;
+  if (m.ev === "progress") {
+    const left = Math.max(0, m.seconds - m.elapsed);
+    $("health-step").textContent = "Measuring, " + (left >= 60 ? Math.floor(left / 60) + " min " + (left % 60) + " s" : left + " s") + " left";
+  }
+  if (m.ev === "analysing") $("health-step").textContent = "Analysing";
+  $("health-cancel").hidden = m.ev !== "progress";
+  if (m.ev === "error") { $("health-error").hidden = false; $("health-error").textContent = m.msg; }
+  if (m.ev === "done") { $("health-error").hidden = true; renderHealth(m.report); }
+}
 
 function renderHealth(r) {
   const v = $("health-verdict");
@@ -530,6 +568,15 @@ function renderHealth(r) {
     }
     ul.appendChild(li);
   }
+  healthTimeline = r.timeline && r.timeline.length > 2 ? r.timeline : null;
+  $("health-plot").hidden = $("health-plot-note").hidden = !healthTimeline;
+  if (healthTimeline) {
+    const sig = healthTimeline.map(p => p[2]), temps = healthTimeline.map(p => p[3]).filter(v => v != null);
+    $("health-plot-note").textContent = "Average frequency of each ten seconds. Noise per ten seconds ranged from σ " +
+      fmt(Math.min(...sig), 1) + " to " + fmt(Math.max(...sig), 1) + " Hz" +
+      (temps.length ? "; coil temperature went from " + fmt(temps[0], 1) + " to " + fmt(temps[temps.length - 1], 1) + " °C." : ".");
+  }
+  dirty = true;
   const c = r.context || {}, s = r.stats || {}, on = [], off = [];
   for (const [k, name] of [["motors", "motors"], ["bed_heater", "bed heater"], ["hotend_heater", "hotend heater"], ["fan", "part fan"]]) (c[k] ? on : off).push(name);
   $("health-context").hidden = false;

@@ -26,6 +26,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import shutil
 import socket
 import sys
@@ -62,16 +63,20 @@ MOONRAKER_BASES = ["http://127.0.0.1:7125", "http://localhost:7125", "http://127
 _moon_base = None
 _uds_override = None
 
-# The two descents of the TAP_DATA macro: (label, CSV name used by the online tool, feedrate)
+# The two descents of the TAP_DATA macro: (label, CSV name used by the online tool, feedrate).
+# Each test adds a random id to the names (tapdata2mms-1a2b3c4d.csv) so uploads never collide.
 TOUCH_RUNS = [("2 mm/s", "tapdata2mms.csv", 120), ("3.3 mm/s", "tapdata3mms.csv", 200)]
 TOUCH_START_Z = 5.0
 TOUCH_END_Z = -0.5
 HEALTH_SECONDS = 10
+HEALTH_CHOICES = (10, 300)       # quick and extended health checks
 TOOL_VERSION = "1.0.0"
 
 CSV_HEADER = "time,frequency,temperature,position_x,position_y,position_z"
 # Config sections and log lines worth having when someone else analyses a dump
 DUMP_SECTIONS = re.compile(r"^(mcu )?(cartographer|scanner)\b|^(stepper_z\d*|bed_mesh|safe_z_home|temperature_sensor cartographer)$")
+# Print start macros, whatever the spelling: PRINT_START, START_PRINT, _PRINT_START_BASE ...
+DUMP_MACROS = re.compile(r"^gcode_macro\s+\w*(print_start|start_print)\w*$", re.I)
 DUMP_LOG_LINES = re.compile(r"cartograph|scanner|retransmit|timer too close|shutdown|lost communication|"
                             r"timeout|error|canbus|mcu '", re.I)
 DUMP_LOG_TAIL = 2 * 1024 * 1024
@@ -156,6 +161,7 @@ class Hub:
         self.clients = set()
         self.status = {"t": "status", "mode": "offline", "msg": "Connecting to Klipper..."}
         self.test = {"t": "test", "ev": "idle"}
+        self.health = {"t": "health", "ev": "idle"}
         self.wake = threading.Event()
 
     def join(self):
@@ -163,6 +169,7 @@ class Hub:
         with self.lock:
             q.put_nowait(self.status)
             q.put_nowait(self.test)
+            q.put_nowait(self.health)
             self.clients.add(q)
         self.wake.set()
         return q
@@ -192,6 +199,10 @@ class Hub:
         if status != self.status:
             self.status = status
             self.publish(status)
+
+    def set_health(self, **fields):
+        self.health = dict(fields, t="health")
+        self.publish(self.health)
 
     def set_test(self, **fields):
         self.test = dict(fields, t="test")
@@ -326,12 +337,18 @@ def drain(q):
             rows.extend(msg["d"])
 
 
-def touch_test():
-    record = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "runs": [], "outcome": "running"}
+def touch_runs(test_id):
+    """TOUCH_RUNS with the test's id in each file name."""
+    return [(label, "%s-%s%s" % (os.path.splitext(name)[0], test_id, os.path.splitext(name)[1]), feed)
+            for label, name, feed in TOUCH_RUNS]
+
+
+def touch_test(test_id):
+    record = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "id": test_id, "runs": [], "outcome": "running"}
     _results["touch"] = record
     try:
         step = lambda text: hub.set_test(ev="step", msg=text)
-        for run, (label, filename, feed) in enumerate(TOUCH_RUNS):
+        for run, (label, filename, feed) in enumerate(touch_runs(test_id)):
             step("Homing (descent %d of %d)" % (run + 1, len(TOUCH_RUNS)))
             gcode("G28")
             step("Moving to Z%g" % TOUCH_START_Z)
@@ -373,9 +390,10 @@ def start_touch_test():
                         "Set position_min to -1 or lower to run it." % (TOUCH_END_Z, info["z_min"]))
     if not _test_lock.acquire(blocking=False):
         raise DiagError("A touch test is already running.")
+    test_id = secrets.token_hex(4)
     hub.set_test(ev="begin", msg="Starting",
-                 runs=[{"label": label, "file": name} for label, name, _ in TOUCH_RUNS])
-    threading.Thread(target=touch_test, daemon=True).start()
+                 runs=[{"label": label, "file": name} for label, name, _ in touch_runs(test_id)])
+    threading.Thread(target=touch_test, args=(test_id,), daemon=True).start()
     return {"started": True}
 
 
@@ -383,17 +401,38 @@ def start_touch_test():
 # Health check
 # --------------------------------------------------------------------------------------
 
-def health_check():
-    """Record the stream for HEALTH_SECONDS with the printer still and look for probe faults."""
+_health_lock = threading.Lock()
+_health_cancel = threading.Event()
+
+
+def health_check(seconds=HEALTH_SECONDS, progress=None):
+    """Record the stream for `seconds` with the printer still and look for probe faults."""
     if hub.status["mode"] != "live":
         raise DiagError("The health check needs the full-rate live stream.")
     if _test_lock.locked():
         raise DiagError("A touch test is running. Run the health check when it has finished.")
+    if not _health_lock.acquire(blocking=False):
+        raise DiagError("A health check is already running.")
+    try:
+        return _health_capture(seconds, progress)
+    finally:
+        _health_lock.release()
+
+
+def _health_capture(seconds, progress):
+    _health_cancel.clear()
     rows = []
     q = hub.join()
     try:
-        deadline = time.monotonic() + HEALTH_SECONDS
-        while time.monotonic() < deadline:
+        start = time.monotonic()
+        told = -1
+        while time.monotonic() - start < seconds:
+            if _health_cancel.is_set():
+                raise DiagError("The health check was cancelled.")
+            elapsed = int(time.monotonic() - start)
+            if progress and elapsed != told:
+                told = elapsed
+                progress(elapsed)
             try:
                 msg = q.get(timeout=1)
             except queue.Empty:
@@ -404,6 +443,8 @@ def health_check():
                 rows.extend(msg["d"])
     finally:
         hub.leave(q)
+    if progress:
+        progress(None)
     st = printer_objects("cartographer&stepper_enable&heater_bed&extruder&fan&print_stats")
     constants = ((st.get("cartographer") or {}).get("mcu") or {}).get("constants") or {}
     context = {
@@ -414,9 +455,39 @@ def health_check():
         "printing": (st.get("print_stats") or {}).get("state") in ("printing", "paused"),
     }
     report = analysis.analyse(rows, minimum_count=constants.get("minimum_count"), context=context)
-    _results["health"].append({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "report": report, "rows": rows})
-    del _results["health"][:-3]
+    report["seconds"] = seconds
+    # A five-minute capture is about 180,000 samples, so only the newest long one is kept
+    kept = [h for h in _results["health"] if len(h["rows"]) < 50000 or len(rows) < 50000]
+    _results["health"] = (kept + [{"time": time.strftime("%Y-%m-%d %H:%M:%S"), "report": report, "rows": rows}])[-3:]
     return report
+
+
+def start_health(seconds):
+    """Run a health check in the background; progress and the report go to the pages as events."""
+    if seconds not in HEALTH_CHOICES:
+        raise DiagError("Unknown health check length.")
+    if _health_lock.locked():
+        raise DiagError("A health check is already running.")
+
+    def progress(elapsed):
+        hub.set_health(ev="analysing" if elapsed is None else "progress", elapsed=elapsed, seconds=seconds)
+
+    def worker():
+        try:
+            hub.set_health(ev="done", report=health_check(seconds, progress))
+        except DiagError as e:
+            hub.set_health(ev="error", msg=str(e))
+        except Exception as e:
+            hub.set_health(ev="error", msg="%s: %s" % (type(e).__name__, e))
+
+    hub.set_health(ev="progress", elapsed=0, seconds=seconds)
+    threading.Thread(target=worker, daemon=True).start()
+    return {"started": True}
+
+
+def cancel_health():
+    _health_cancel.set()
+    return {"cancelled": True}
 
 
 # --------------------------------------------------------------------------------------
@@ -448,33 +519,56 @@ def log_excerpt(path):
             + "\n\n# Latest MCU statistics\n\n" + "\n".join(stats) + "\n")
 
 
+def macros_text(config):
+    """The print start macros as they are written in the config files, in Klipper's own format."""
+    out = []
+    for section, options in config.items():
+        if not DUMP_MACROS.search(section):
+            continue
+        out.append("[%s]" % section)
+        for key, value in (options or {}).items():
+            lines = str(value).split("\n")
+            out.append("%s: %s" % (key, lines[0]) if lines[0] else "%s:" % key)
+            out.extend("  " + l if l else "" for l in lines[1:])
+        out.append("")
+    return "\n".join(out)
+
+
 def build_dump():
     """Return (filename, bytes) of a zip with every result this session has, for someone else to analyse."""
     notes = []
-    if not _results["health"]:
+    if _health_lock.locked():
+        notes.append("A health check was still running when this dump was made, so it is not included.")
+    elif not _results["health"]:
         try:
             health_check()  # a dump without a capture is not much use
         except DiagError as e:
             notes.append("No health check is included: %s" % e)
     info, _ = moonraker("/printer/info")
     info = info or {}
-    st = printer_objects("cartographer&configfile=settings&toolhead&print_stats&stepper_enable&heater_bed&extruder&fan"
+    st = printer_objects("cartographer&configfile=settings,config&toolhead&print_stats&stepper_enable&heater_bed&extruder&fan"
                          "&mcu%20cartographer&mcu%20scanner&temperature_sensor%20cartographer")
-    settings = (st.pop("configfile", None) or {}).get("settings") or {}
+    configfile = st.pop("configfile", None) or {}
+    settings = configfile.get("settings") or {}
+    macros = macros_text(configfile.get("config") or {})
+    if not macros:
+        notes.append("No PRINT_START or START_PRINT macro was found in the config.")
     plugin = [os.path.basename(p)[len("cartographer3d_plugin-"):-len(".dist-info")] for p in
               glob.glob(os.path.join(BASEDIR, "klippy-env", "lib", "python3*", "site-packages",
                                      "cartographer3d_plugin-*.dist-info"))]
     stamp = time.strftime("%Y%m%d-%H%M%S")
     touch = _results["touch"]
+    probe_mcu = st.get("mcu cartographer") or st.get("mcu scanner") or {}
     summary = {
         "tool": "Cartographer Diagnostics", "tool_version": TOOL_VERSION,
         "created": time.strftime("%Y-%m-%d %H:%M:%S %z"),
         "klipper_version": info.get("software_version"), "klippy_state": info.get("state"),
         "plugin_version": plugin[0] if plugin else None,
+        "probe_firmware_version": probe_mcu.get("mcu_version"),
         "stream": hub.status.get("mode"), "live_addon_installed": os.path.exists(EXTRA_DST),
         "sample_columns": CSV_HEADER.split(",") + ["raw_count"],
         "health_checks": [h["time"] for h in _results["health"]],
-        "touch_test": touch and {"time": touch["time"], "outcome": touch["outcome"],
+        "touch_test": touch and {"time": touch["time"], "id": touch["id"], "outcome": touch["outcome"],
                                  "runs": [{k: r[k] for k in ("label", "file", "feedrate")} for r in touch["runs"]]},
         "notes": notes,
     }
@@ -483,6 +577,8 @@ def build_dump():
         z.writestr("summary.json", json.dumps(summary, indent=2))
         z.writestr("printer_status.json", json.dumps(st, indent=2))
         z.writestr("config.json", json.dumps({k: v for k, v in settings.items() if DUMP_SECTIONS.search(k)}, indent=2))
+        if macros:
+            z.writestr("print_start_macros.cfg", macros)
         for n, h in enumerate(_results["health"], 1):
             z.writestr("health_%d/report.json" % n, json.dumps(dict(h["report"], time=h["time"]), indent=2))
             z.writestr("health_%d/capture.csv" % n, csv_text(h["rows"], raw_count=True))
@@ -667,7 +763,10 @@ class Handler(BaseHTTPRequestHandler):
             self.rfile.read(min(length, 65536))
         except ValueError:
             return self.send_json({"error": "Bad request"}, 400)
-        actions = {"/api/touchtest": start_touch_test, "/api/health": health_check, "/api/install-extra": install_extra,
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        seconds = (query.get("seconds") or [str(HEALTH_SECONDS)])[0]
+        actions = {"/api/touchtest": start_touch_test, "/api/health/cancel": cancel_health,
+                   "/api/health": lambda: start_health(int(seconds) if seconds.isdigit() else 0), "/api/install-extra": install_extra,
                    "/api/restart": restart_klipper, "/api/emergency-stop": emergency_stop}
         fn = actions.get(urllib.parse.urlsplit(self.path).path)
         if fn is None:

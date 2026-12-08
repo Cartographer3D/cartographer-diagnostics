@@ -5,8 +5,8 @@ sample stream live and checks it for faults.
 
 - **Live stream** - the probe's frequency readings as they arrive (about 600 a second),
   with noise, coil temperature, sample rate and toolhead Z.
-- **Health check** - records 10 seconds with the printer still and looks for the signs of
-  a faulty probe.
+- **Health check** - records 10 seconds (or 5 minutes) with the printer still and looks
+  for the signs of a faulty probe.
 - **Data dump** - a zip of the results, probe config and log excerpts for someone else
   to analyse.
 - **Touch test** - runs the `TAP_DATA` moves from
@@ -71,6 +71,12 @@ To remove it, delete `[cartographer_live]` from `printer.cfg`, delete
 | Drift | A steady trend while nothing moves | Warming or cooling, coil mount moving |
 | Coil temperature | Implausible or jumping thermistor reading | Open, shorted or noisy thermistor |
 
+The **extended check** records for 5 minutes instead of 10 seconds. It adds a
+"Noise over time" check (noise that comes and goes, such as a heater cycling or an
+intermittent connection) and a chart of how the reading wandered through the capture.
+Drift that comes with a change in coil temperature is reported as information, not as a
+fault.
+
 The result says whether motors, heaters and the fan were on, so a run with them on can
 be compared against a run with them off.
 
@@ -91,12 +97,13 @@ bed and a clean nozzle. An emergency stop button is shown while it runs.
 
 | File | Contents |
 |---|---|
-| `summary.json` | Tool, Klipper and plugin versions, and what the zip contains |
+| `summary.json` | Tool, Klipper, plugin and probe firmware versions, and what the zip contains |
 | `health_N/report.json` | Each health check from this session (the last three) |
 | `health_N/capture.csv` | The raw samples behind it, with the raw count as a last column |
-| `touch_test/*.csv` | The last touch test's descents, in `CARTOGRAPHER_STREAM` format |
+| `touch_test/*.csv` | The last touch test's descents, in `CARTOGRAPHER_STREAM` format. Each test's files share a random id (`tapdata2mms-1a2b3c4d.csv`) so uploads stay unique |
 | `printer_status.json` | Probe, toolhead, heater and MCU status from Klipper |
 | `config.json` | The probe, Z stepper, bed mesh and homing config sections |
+| `print_start_macros.cfg` | Any `PRINT_START` / `START_PRINT` macros, as written in the config |
 | `klippy_excerpt.log` | Lines from the end of `klippy.log` about the probe, communication and errors |
 
 If no health check has been run yet, one is recorded first. The config sections include
